@@ -154,6 +154,8 @@ declare module 'koishi' {
     ggcevo_mining: GgcEvoMiningState
     ggcevo_explore: GgcEvoExploreState
     ggcevo_explore_stats: GgcEvoExploreStat
+    ggcevo_wish: GgcEvoWish
+    ggcevo_wish_log: GgcEvoWishLog
   }
 }
 
@@ -257,6 +259,38 @@ export interface GgcEvoExploreStat {
   total_coins: number
   /** 最近一次更新/领取时间 */
   update_time: Date
+}
+
+/** 祈愿池ID枚举(普通=0, 稀有=1) */
+export type WishPool = 0 | 1
+
+/**
+ * 祈愿状态表
+ * 每个用户(句柄)同时只有一条祈愿记录, 祈愿效果持续到下次祈愿时覆盖
+ */
+export interface GgcEvoWish {
+  /** 祈愿身份标识, 复用游戏句柄字符串 */
+  user_id: string
+  /** 当前激活的祈愿效果ID (0=蚱蜢优购, 1=灵狐升运, 2=王权增幅, 3=金柚赐福, 4=夜市赠礼, 10=悲鸣之锋, 11=精灵双倍, 12=喵喵财源, 13=暴击韵律, 14=酥手空空) */
+  wish_id: number
+  /** 祈愿池 (0=普通, 1=稀有) */
+  pool: WishPool
+  /** 本次祈愿扣掉的金币数 */
+  cost: number
+  /** 最近一次祈愿时间 */
+  wish_time: Date
+  /** 最近一次祈愿日期(YYYY-MM-DD, 用于每日一次限制) */
+  wish_date: string
+}
+
+/** 祈愿日志 */
+export interface GgcEvoWishLog {
+  id: number
+  user_id: string
+  wish_id: number
+  pool: WishPool
+  cost: number
+  create_time: Date
 }
 
 export interface Backpack {
@@ -587,6 +621,31 @@ export function apply(ctx: Context, config: Config) {
     update_time: 'timestamp',
   }, {
     primary: ['user_id', 'galaxy_id'],
+  })
+
+  // ========== 数据库模型扩展 (祈愿) ==========
+
+  ctx.model.extend('ggcevo_wish', {
+    user_id: 'string',
+    wish_id: 'unsigned',
+    pool: 'unsigned',
+    cost: 'unsigned',
+    wish_time: 'timestamp',
+    wish_date: 'string',
+  }, {
+    primary: 'user_id',
+  })
+
+  ctx.model.extend('ggcevo_wish_log', {
+    id: 'unsigned',
+    user_id: 'string',
+    wish_id: 'unsigned',
+    pool: 'unsigned',
+    cost: 'unsigned',
+    create_time: 'timestamp',
+  }, {
+    primary: 'id',
+    autoInc: true,
   })
 
   // ========== 地图检测定时任务 ==========
@@ -2724,6 +2783,177 @@ export function apply(ctx: Context, config: Config) {
       return `✅ 赎罪券使用成功！`;
     });
 
+  // ========== 祈愿系统 ==========
+
+  /** 祈愿池配置 */
+  const WISH_COST = 100 // 每次祈愿消耗金币
+  const WISH_DAILY_LIMIT = 1 // 每日次数上限
+
+  /** 祈愿定义 */
+  interface WishDef {
+    id: number
+    name: string
+    desc: string
+    immediate: boolean
+    rewardCoins?: number
+    rewardGugub?: number
+    penaltyCoins?: number
+  }
+
+  /** 普通祈愿(95%概率) */
+  const COMMON_WISHES: WishDef[] = [
+    { id: 0, name: '蚱蜢优购', desc: '下一次购买非传奇类型武器享有 5% 的折扣', immediate: false },
+    { id: 1, name: '灵狐升运', desc: '下一次升级或改装武器享有 5% 的折扣', immediate: false },
+    { id: 2, name: '王权增幅', desc: '下一次使用非传奇类型武器攻击时伤害提高 5%', immediate: false },
+    { id: 3, name: '金柚赐福', desc: '立即获得 300 金币', immediate: true, rewardCoins: 300 },
+    { id: 4, name: '夜市赠礼', desc: '立即获得 3 枚咕咕币', immediate: true, rewardGugub: 3 },
+  ]
+
+  /** 稀有祈愿(5%概率) */
+  const RARE_WISHES: WishDef[] = [
+    { id: 10, name: '悲鸣之锋', desc: '下一次使用非传奇类型武器攻击时伤害提高 10%, 每有一级额外提高 5%', immediate: false },
+    { id: 11, name: '精灵双倍', desc: '下一次使用武器攻击额外获得 100% 的金币', immediate: false },
+    { id: 12, name: '喵喵财源', desc: '立刻获得 10 枚咕咕币和 1000 金币', immediate: true, rewardCoins: 1000, rewardGugub: 10 },
+    { id: 13, name: '暴击韵律', desc: '下一次使用武器攻击时暴击率提高 10%, 暴击伤害提高 10%', immediate: false },
+    { id: 14, name: '酥手空空', desc: '立即失去 50 枚金币', immediate: true, penaltyCoins: 50 },
+  ]
+
+  /** 获取今日日期字符串 YYYY-MM-DD */
+  const getTodayStr = (): string => {
+    const d = new Date()
+    const y = d.getFullYear()
+    const m = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${y}-${m}-${day}`
+  }
+
+  /** 给用户增加背包物品(金币或咕咕币) */
+  const addBackpackItem = async (handle: string, itemId: number, delta: number): Promise<void> => {
+    const [existing] = await ctx.database.get('ggcevo_backpack', { user_id: handle, item_id: itemId })
+    const currentCount = existing?.count || 0
+    const newCount = Math.max(0, currentCount + delta) // 防止负数
+    if (newCount <= 0) {
+      if (existing) await ctx.database.remove('ggcevo_backpack', { user_id: handle, item_id: itemId })
+    } else {
+      await ctx.database.upsert('ggcevo_backpack', [{ user_id: handle, item_id: itemId, count: newCount }])
+    }
+  }
+
+  ctx.command('ggcevo/祈愿', '每日祈愿一次, 消耗100金币, 95%普通祈愿 / 5%稀有祈愿')
+    .usage('每用户每天可使用一次, 祈愿效果持续到下次祈愿时被覆盖')
+    .action(async (argv) => {
+      const session = argv.session
+
+      const handle = await getHandle(session)
+      if (!handle) {
+        return '🔒 需要先绑定游戏句柄。\n💡 使用 `绑定句柄` 命令进行绑定。'
+      }
+
+      // 每日一次限制
+      const todayStr = getTodayStr()
+      const [existingWish] = await ctx.database.get('ggcevo_wish', { user_id: handle })
+      if (existingWish && existingWish.wish_date === todayStr) {
+        const poolLabel = existingWish.pool === 0 ? '【普通】' : '【稀有】'
+        const wishDef = (existingWish.pool === 0 ? COMMON_WISHES : RARE_WISHES).find(w => w.id === existingWish.wish_id)
+        const wishName = wishDef?.name || `未知祈愿#${existingWish.wish_id}`
+        return `📅 今日(今天 ${todayStr})已经祈愿过了, 请明天再来。\n💡 当前激活祈愿: ${poolLabel} ${wishName}`
+      }
+
+      // 检查金币是否足够支付祈愿费用
+      const [goldItem] = await ctx.database.get('ggcevo_backpack', { user_id: handle, item_id: 1 })
+      const currentGold = goldItem?.count || 0
+      if (currentGold < WISH_COST) {
+        return `❌ 金币不足! 祈愿需要消耗 ${WISH_COST} 金币, 当前仅 ${currentGold} 金币。\n💡 可通过签到、挖矿、探索等方式获取金币。`
+      }
+
+      // 扣祈愿费用
+      await addBackpackItem(handle, 1, -WISH_COST)
+
+      // 抽取祈愿: 95%普通, 5%稀有
+      const rollPool: WishPool = Math.random() < 0.95 ? 0 : 1
+      const poolList = rollPool === 0 ? COMMON_WISHES : RARE_WISHES
+      const rollIndex = Math.floor(Math.random() * poolList.length)
+      const wish = poolList[rollIndex]
+
+      // 应用即时效果
+      let resultLines: string[] = []
+      resultLines.push(`🌟 祈愿结果: ${rollPool === 0 ? '【普通祈愿】' : '【稀有祈愿】'} ${wish.name}`)
+      resultLines.push(`📜 效果: ${wish.desc}`)
+
+      if (wish.immediate) {
+        if (wish.rewardCoins) {
+          await addBackpackItem(handle, 1, wish.rewardCoins)
+          resultLines.push(`💰 获得 ${wish.rewardCoins} 金币`)
+        }
+        if (wish.rewardGugub) {
+          await addBackpackItem(handle, 2, wish.rewardGugub)
+          resultLines.push(`🪙 获得 ${wish.rewardGugub} 咕咕币`)
+        }
+        if (wish.penaltyCoins) {
+          await addBackpackItem(handle, 1, -wish.penaltyCoins)
+          resultLines.push(`💸 失去 ${wish.penaltyCoins} 金币`)
+        }
+      } else {
+        resultLines.push(`⏳ 效果已激活, 持续到下次祈愿时被覆盖`)
+      }
+
+      // 写入祈愿状态表(覆盖旧状态)
+      await ctx.database.upsert('ggcevo_wish', [{
+        user_id: handle,
+        wish_id: wish.id,
+        pool: rollPool,
+        cost: WISH_COST,
+        wish_time: new Date(),
+        wish_date: todayStr,
+      }])
+
+      // 写入祈愿日志
+      await ctx.database.create('ggcevo_wish_log', {
+        user_id: handle,
+        wish_id: wish.id,
+        pool: rollPool,
+        cost: WISH_COST,
+        create_time: new Date(),
+      })
+
+      resultLines.push(`\n💎 已消耗 ${WISH_COST} 金币`)
+      resultLines.push(`📅 今日已完成祈愿, 明日再来。`)
+      return resultLines.join('\n')
+    })
+
+  ctx.command('ggcevo/祈愿状态', '查看当前激活的祈愿效果与历史')
+    .action(async (argv) => {
+      const session = argv.session
+      const handle = await getHandle(session)
+      if (!handle) {
+        return '🔒 需要先绑定游戏句柄。'
+      }
+
+      const [current] = await ctx.database.get('ggcevo_wish', { user_id: handle })
+      const todayStr = getTodayStr()
+      const todayDone = current && current.wish_date === todayStr
+
+      const lines: string[] = []
+      if (!current) {
+        lines.push('📭 当前尚未祈愿过。')
+        lines.push('💡 使用 `祈愿` 命令进行每日祈愿(消耗100金币)。')
+      } else {
+        const poolLabel = current.pool === 0 ? '【普通】' : '【稀有】'
+        const wishDef = (current.pool === 0 ? COMMON_WISHES : RARE_WISHES).find(w => w.id === current.wish_id)
+        const name = wishDef?.name || `未知祈愿#${current.wish_id}`
+        lines.push(`🔮 当前祈愿: ${poolLabel} ${name}`)
+        if (wishDef) {
+          lines.push(`📜 效果: ${wishDef.desc}`)
+        }
+        lines.push(`⏰ 祈愿时间: ${current.wish_time.toLocaleString('zh-CN')}`)
+        lines.push(todayDone
+          ? `📅 今日已祈愿, 明日可再次祈愿。`
+          : `📅 今日尚未祈愿, 可使用 \`祈愿\` 命令刷新。`)
+        lines.push(`ℹ️ 祈愿效果持续到下次祈愿时被覆盖。`)
+      }
+      return lines.join('\n')
+    })
+
   // ========== 腾讯文档 API (用户级/应用级账号双模式) ==========
   // 用户级模式: 配置 client_id + access_token + open_id (通过扫码授权获取, 无需 client_secret)
   // 应用级模式: 配置 client_id + client_secret (自动获取并刷新 token, 无需手动填 access_token)
@@ -3347,6 +3577,7 @@ export function apply(ctx: Context, config: Config) {
         { key: 'sign', icon: '签', label: '签到', desc: '每日签到, 获取金币与咕咕币' },
         { key: 'mine', icon: '挖', label: '挖矿', desc: '领取挂机挖矿收益(每半小时4金币)' },
         { key: 'explore', icon: '探', label: '探索', desc: '选择星系进行12小时探索' },
+        { key: 'wish', icon: '祈', label: '祈愿', desc: '每日祈愿一次, 消耗100金币, 95%普通 / 5%稀有' },
         { key: 'makeup', icon: '补', label: '补签', desc: '使用补签券补签漏签日期' },
       ],
     },
@@ -3355,6 +3586,7 @@ export function apply(ctx: Context, config: Config) {
       items: [
         { key: 'inv', icon: '包', label: '背包', desc: '查看自己的物品背包' },
         { key: 'profile', icon: '信', label: '个人信息', desc: '查看签到统计与个人信息' },
+        { key: 'wishStatus', icon: '愿', label: '祈愿状态', desc: '查看当前激活的祈愿效果' },
         { key: 'use', icon: '用', label: '使用 <名称>', desc: '使用指定物品(如赎罪券等)' },
       ],
     },
