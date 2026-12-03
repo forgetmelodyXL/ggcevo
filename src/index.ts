@@ -2954,6 +2954,39 @@ export function apply(ctx: Context, config: Config) {
       return lines.join('\n')
     })
 
+  ctx.command('ggcevo/祈愿概率', '查看所有祈愿池的概率与效果说明')
+    .action(async () => {
+      let message = `🔮 祈愿概率说明\n`
+      message += `─────────────\n`
+      message += `【使用方法】\n`
+      message += `  每日祈愿一次, 消耗 ${WISH_COST} 金币\n`
+      message += `  每日一次限制(次日0点重置)\n`
+      message += `  祈愿效果持续到下次祈愿时被覆盖\n`
+      message += `─────────────\n`
+      message += `【祈愿池权重】\n`
+      message += `  95% 概率抽取普通祈愿(5种效果等概率)\n`
+      message += `  5%  概率抽取稀有祈愿(5种效果等概率)\n`
+      message += `─────────────\n`
+      message += `【普通祈愿池】 单种概率 = 95% / 5 = 19.0%\n`
+      for (const w of COMMON_WISHES) {
+        message += `  · ${w.name}: ${w.desc}\n`
+      }
+      message += `─────────────\n`
+      message += `【稀有祈愿池】 单种概率 = 5% / 5 = 1.0%\n`
+      for (const w of RARE_WISHES) {
+        message += `  · ${w.name}: ${w.desc}\n`
+      }
+      message += `─────────────\n`
+      message += `【即时生效类说明】\n`
+      message += `  ✅ 普通: 金柚赐福(+300金币) / 夜市赠礼(+3咕咕币)\n`
+      message += `  ✅ 稀有: 喵喵财源(+1000金币 +10咕咕币) / 酥手空空(-50金币)\n`
+      message += `─────────────\n`
+      message += `【待武器/攻击系统上线后生效】\n`
+      message += `  ⏳ 普通: 蚱蜢优购 / 灵狐升运 / 王权增幅\n`
+      message += `  ⏳ 稀有: 悲鸣之锋 / 精灵双倍 / 暴击韵律\n`
+      return message
+    })
+
   // ========== 腾讯文档 API (用户级/应用级账号双模式) ==========
   // 用户级模式: 配置 client_id + access_token + open_id (通过扫码授权获取, 无需 client_secret)
   // 应用级模式: 配置 client_id + client_secret (自动获取并刷新 token, 无需手动填 access_token)
@@ -3587,6 +3620,7 @@ export function apply(ctx: Context, config: Config) {
         { key: 'inv', icon: '包', label: '背包', desc: '查看自己的物品背包' },
         { key: 'profile', icon: '信', label: '个人信息', desc: '查看签到统计与个人信息' },
         { key: 'wishStatus', icon: '愿', label: '祈愿状态', desc: '查看当前激活的祈愿效果' },
+        { key: 'wishOdds', icon: '详', label: '祈愿概率', desc: '查看祈愿池概率与全部效果说明' },
         { key: 'use', icon: '用', label: '使用 <名称>', desc: '使用指定物品(如赎罪券等)' },
       ],
     },
